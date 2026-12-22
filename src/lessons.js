@@ -2,6 +2,7 @@ import { InlineKeyboard } from 'grammy';
 import * as db from './db.js';
 import { ENV } from './config.js';
 import { money, escapeHtml, screen, kbBackMain, kbPayMethods } from './ui.js';
+import { showGroupList } from './groups.js';
 
 // Часовой пояс расписания берётся из настроек (lesson_tz).
 let TZ = 'Europe/Berlin';
@@ -255,37 +256,13 @@ export async function sendLessonReminders(bot) {
 
 // ---------------------------------------------------------------------
 export function registerLessons(bot) {
-  // --- Главный экран: запись к преподавателю под контролем Ангелины ------
+  // --- Набор закрыт: старая кнопка «Индивидуальные уроки» ведёт на экран «набор закрыт»
   bot.callbackQuery('slots:days', async (ctx) => {
     await ctx.answerCallbackQuery();
-    const user = await db.ensureUser(ctx.from);
-    await db.setState(user.id, 'slot_request', {});
-    const text =
-      '🎓 <b>Индивидуальные уроки</b>\n\n' +
-      '<b>Занятия с Ангелиной</b>\n' +
-      'Разовое: 45 мин — 12 €, 60 мин — 14 €\n' +
-      'Абонемент 10 занятий: 45 мин — 114 €, 60 мин — 130 €\n\n' +
-      '<b>Занятия с преподавателем команды</b>\n' +
-      'Разовое: 45 мин — 10 €, 60 мин — 12 €\n' +
-      'Абонемент 10 занятий: 45 мин — 95 €, 60 мин — 110 €\n\n' +
-      '💳 Оплата <b>до урока</b> на Monobank / PayPal — в гривнах, долларах или евро.\n' +
-      '❌ Карты и рубли РФ/РБ не принимаются.\n\n' +
-      'У Ангелины сейчас нет свободных мест для новых учеников, ' +
-      'но начать можно с проверенным преподавателем команды — ' +
-      'все работают под её контролем и по её методике.\n\n' +
-      'Напиши одним сообщением:\n' +
-      '• свой уровень немецкого\n' +
-      '• цель изучения\n' +
-      '• опыт — как давно и как учишь язык\n\n' +
-      'Ангелина подберёт преподавателя лично под тебя 🙌';
-
-    const kb = new InlineKeyboard();
-    kb.text('← Назад', 'menu:lessons');
-
-    await screen(ctx, text, kb);
+    await showGroupList(ctx);
   });
 
-  // --- Приём ответа с уровнем/целью/опытом -------------------------------
+  // --- Если человек уже начал писать заявку — заявку не принимаем --------
   bot.on('message:text', async (ctx, next) => {
     if (ctx.chat.type !== 'private') return next();
     if (ctx.message.text?.startsWith('/')) return next();
@@ -294,17 +271,8 @@ export function registerLessons(bot) {
     if (user.state !== 'slot_request') return next();
 
     await db.clearState(user.id);
-    await ctx.reply('Спасибо! Передала Ангелине — она подберёт преподавателя и вернётся к тебе 🙌',
+    await ctx.reply('Набор на занятия сейчас закрыт.',
       { reply_markup: kbBackMain() });
-
-    await ctx.api.sendMessage(
-      ENV.ADMIN_CHAT_ID,
-      `🎓 <b>Заявка на индивидуальные (к преподавателю)</b>\n\n` +
-      `От: ${escapeHtml(user.first_name ?? '')} ` +
-      `${user.username ? '@' + user.username : `(id ${user.tg_id})`}\n\n` +
-      escapeHtml(ctx.message.text.slice(0, 600)),
-      { parse_mode: 'HTML' },
-    ).catch(() => {});
   });
 
   // -------------------------------------------------------------------
