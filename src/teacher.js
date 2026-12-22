@@ -116,6 +116,25 @@ async function showCabinet(ctx) {
 
 // ---------------------------------------------------------------------
 export function registerTeacher(bot) {
+  // Кнопки кабинета (tc:...) меняют то же сообщение, а не присылают новое.
+  // Команды (/cab) и ответы на текст по-прежнему идут новым сообщением.
+  bot.use(async (ctx, next) => {
+    const data = ctx.callbackQuery?.data;
+    if (data?.startsWith('tc:') && ctx.callbackQuery.message) {
+      const sendNew = ctx.reply.bind(ctx);
+      ctx.reply = async (text, other = {}) => {
+        try {
+          return await ctx.editMessageText(text, other);
+        } catch (e) {
+          const msg = String(e?.description || e?.message || '');
+          if (msg.includes('message is not modified')) return;
+          return sendNew(text, other);
+        }
+      };
+    }
+    await next();
+  });
+
   // Открыть кабинет — команда и кнопка
   bot.command('cab', (ctx) => { if (isOwner(ctx)) return showCabinet(ctx); });
   bot.command('kabinet', (ctx) => { if (isOwner(ctx)) return showCabinet(ctx); });
