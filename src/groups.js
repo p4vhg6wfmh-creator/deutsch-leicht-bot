@@ -1,519 +1,573 @@
 import { InlineKeyboard } from 'grammy';
 import * as db from './db.js';
-import { ENV, PAY_METHODS } from './config.js';
-import { money, escapeHtml, kbBackMain, kbPayMethods, screen } from './ui.js';
+import { ENV } from './config.js';
 
-// Промежутки времени. В callback_data уходит только латинский код —
-// Telegram ограничивает эти данные 64 байтами, а кириллица занимает по 2.
-export const TIME_SLOTS = {
-  morning:   '🌅 Утро · 9:00–12:00',
-  day:       '☀️ День · 12:00–15:00',
-  afternoon: '🌤 После обеда · 15:00–18:00',
-  evening:   '🌙 Вечер · 18:00–21:00',
-  any:       'Мне подойдёт любое',
-};
+const TZ = 'Europe/Kyiv';
+const uah = (n) => `${Number(n).toFixed(0)} грн`;
 
-// Ссылки на живые Telegram-группы по уровням
-const GROUP_LINKS = {
-  A1: 'https://t.me/A1deutschgruppe',
-  A2: 'https://t.me/A2deutschgruppe',
-  B1: 'https://t.me/b1deutschgruppe',
-};
-
-// ---------------------------------------------------------------------
-// Доступ к данным
-// ---------------------------------------------------------------------
-export async function listGroups() {
-  const { data } = await db.supabase
-    .from('groups_public')
-    .select('*')
-    .eq('is_active', true)
-    .order('sort_order', { ascending: true });
-  return data ?? [];
+function today() {
+  return new Intl.DateTimeFormat('en-CA', { timeZone: TZ }).format(new Date());
 }
-
-export async function getGroup(id) {
-  const { data } = await db.supabase
-    .from('groups_public').select('*').eq('id', id).maybeSingle();
-  return data;
+function monthStart() {
+  const t = today();
+  return t.slice(0, 8) + '01';
 }
-
-export async function countOpenGroups() {
-  const { count } = await db.supabase
-    .from('groups')
-    .select('id', { count: 'exact', head: true })
-    .eq('is_active', true);
-  return count ?? 0;
+function fmtDate(d) {
+  return new Intl.DateTimeFormat('ru-RU', { day: 'numeric', month: 'short' })
+    .format(new Date(d + 'T12:00:00'));
 }
-
-async function getMember(groupId, userId) {
-  const { data } = await db.supabase
-    .from('group_members')
-    .select('*')
-    .eq('group_id', groupId)
-    .eq('user_id', userId)
-    .maybeSingle();
-  return data;
-}
-
-export async function memberships(userId) {
-  const { data } = await db.supabase
-    .from('group_members')
-    .select('*, groups(level, title, schedule_text, platform)')
-    .eq('user_id', userId)
-    .neq('status', 'left');
-  return data ?? [];
-}
-
-// ---------------------------------------------------------------------
-// Отрисовка
-// ---------------------------------------------------------------------
-function groupLine(g) {
-  // Интенсив по грамматике — своя подпись
-  if (g.level === 'A1-B1') {
-    return `🎯 Интенсив по грамматике А1–Б1`;
-  }
-
-  // Обычная группа: уровень + расписание (без счётчика мест)
-  const when = g.schedule_text || g.start_note || '';
-  return `👥 Группа ${g.level}${when ? ' · ' + when : ''}`;
-}
-
-export async function showGroupList(ctx) {
-  const settings = await db.getSettings(true);
-
-  const kb = new InlineKeyboard();
-  // Кнопка бесплатного файла появляется сама, когда в settings есть free_file_id
-  if (settings.free_file_id) {
-    kb.text('🎁 Бесплатный мини-урок: первые шаги', 'free:first').row();
-  }
-  kb.text('📘 Книги и материалы', 'menu:materials').row();
-  kb.text('← В главное меню', 'menu:main');
-
-  const text =
-    '📚 <b>Занятия с преподавателем</b>\n\n' +
-    'Набор на занятия сейчас закрыт.\n\n' +
-    'Пока можно заниматься самостоятельно — выбирай 👇';
-
-  await screen(ctx, text, kb);
-}
-
-async function showGroupCard(ctx, group, prefix = '') {
-  const user   = await db.ensureUser(ctx.from);
-  const member = await getMember(group.id, user.id);
-
-  const when = group.schedule_text
-    ? `Расписание: <b>${escapeHtml(group.schedule_text)}</b>`
-    : 'Расписание согласуем с набранной группой — спрошу у всех удобное время.';
-
-  const text =
-    `${prefix}${prefix ? '\n\n' : ''}` +
-    `<b>${escapeHtml(group.title)}</b>\n\n` +
-    `${group.description ?? ''}\n\n` +
-    `${when}\n` +
-    `Платформа: ${escapeHtml(group.platform)}\n` +
-    `Стоимость: <b>${money(group.price_eur)}</b> в месяц` +
-    (group.drop_in_eur ? ` · разовое ${money(group.drop_in_eur)}` : '');
-
-  const kb = new InlineKeyboard();
-  if (member && member.status !== 'left') {
-    kb.text('✅ Ты уже записана(-н)', 'noop').row();
-  } else {
-    kb.text('Хочу заниматься в этой группе', `grpwant:${group.id}`).row();
-  }
-  kb.text('← Назад к списку', 'menu:lessons').row();
-  kb.text('☰ Главное меню', 'menu:main');
-
-  await screen(ctx, text, kb);
-}
-
-// ---------------------------------------------------------------------
-// Выставление счёта участнику (вызывается владельцем)
-// ---------------------------------------------------------------------
-export async function sendInvoice(bot, group, member, user) {
-  const order = await db.createOrder(user, {
-    type:      'cohort',
-    id:        group.id,
-    title:     `${group.title} — месяц`,
-    price_eur: group.price_eur,
-  });
-
-  const when = group.schedule_text
-    ? `Расписание: ${group.schedule_text}\n`
-    : '';
-
-  await bot.api.sendMessage(
-    user.tg_id,
-    `<b>${escapeHtml(group.title)}</b>\n\n` +
-    when +
-    `К оплате за месяц: <b>${money(group.price_eur)}</b>\n\n` +
-    `Выбери удобный способ оплаты:`,
-    { parse_mode: 'HTML', reply_markup: kbPayMethods(order.id) },
-  );
-
-  return order;
-}
-
-// ---------------------------------------------------------------------
-// Выдача доступа после подтверждения оплаты
-// ---------------------------------------------------------------------
-export async function deliverCohort(bot, order, tgId) {
-  const group = await getGroup(order.product_ref);
-  const { data: user } = await db.supabase
-    .from('users').select('id').eq('tg_id', tgId).single();
-
-  const member = await getMember(group.id, user.id);
-
-  // Продлеваем от текущей даты окончания, если она в будущем
-  const base = member?.paid_until && new Date(member.paid_until) > new Date()
-    ? new Date(member.paid_until)
-    : new Date();
-  const paidUntil = new Date(base);
-  paidUntil.setMonth(paidUntil.getMonth() + 1);
-  const paidUntilStr = paidUntil.toISOString().slice(0, 10);
-
-  if (member) {
-    await db.supabase
-      .from('group_members')
-      .update({ status: 'active', paid_until: paidUntilStr, last_reminded_at: null })
-      .eq('id', member.id);
-  } else {
-    await db.supabase
-      .from('group_members')
-      .insert({
-        group_id: group.id, user_id: user.id,
-        status: 'active', paid_until: paidUntilStr,
-      });
-  }
-
-  let text =
-    `Оплата подтверждена 🎉\n\n` +
-    `Ты в группе «${group.title}». Оплачено до ${paidUntilStr}.`;
-  if (group.schedule_text) text += `\nРасписание: ${group.schedule_text}`;
-
-  await bot.api.sendMessage(tgId, text);
-
-  if (group.chat_invite_link) {
-    await bot.api.sendMessage(tgId, `Чат группы: ${group.chat_invite_link}`);
-  }
-
-  // Уведомление преподавателю
-  const { data: teacher } = await db.supabase
-    .from('teachers').select('tg_id').eq('id', group.teacher_id).maybeSingle();
-  if (teacher?.tg_id) {
-    await bot.api.sendMessage(
-      teacher.tg_id,
-      `💰 Оплата в группе «${group.title}». Оплачено до ${paidUntilStr}.`,
-    ).catch(() => {});
-  }
-}
-
-// ---------------------------------------------------------------------
-// Напоминания о продлении (вызывается по расписанию)
-// ---------------------------------------------------------------------
-export async function runRenewalReminders(bot) {
-  const settings = await db.getSettings(true);
-  const days  = Number(settings.renew_remind_days || 3);
-  const grace = Number(settings.grace_days || 3);
-
-  const today = new Date();
-  const soon  = new Date(today); soon.setDate(soon.getDate() + days);
-  const dead  = new Date(today); dead.setDate(dead.getDate() - grace);
-
-  const iso = (d) => d.toISOString().slice(0, 10);
-
-  const { data: members } = await db.supabase
-    .from('group_members')
-    .select('*, groups(*), users(tg_id, first_name)')
-    .eq('status', 'active')
-    .lte('paid_until', iso(soon));
-
-  let sent = 0;
-
-  for (const m of members ?? []) {
-    const paidUntil = new Date(m.paid_until);
-
-    // Просрочка дольше грейса — снимаем с активных, пишем владельцу
-    if (paidUntil < dead) {
-      await db.supabase
-        .from('group_members').update({ status: 'reserved' }).eq('id', m.id);
-      await bot.api.sendMessage(
-        ENV.ADMIN_CHAT_ID,
-        `⚠️ ${m.users.first_name ?? 'Участник'} не продлил(а) оплату ` +
-        `в группе «${m.groups.title}» (истекла ${m.paid_until}).`,
-      ).catch(() => {});
-      continue;
-    }
-
-    // Не напоминаем дважды в сутки
-    if (m.last_reminded_at &&
-        Date.now() - new Date(m.last_reminded_at).getTime() < 20 * 3600 * 1000) {
-      continue;
-    }
-
-    const left = Math.ceil((paidUntil - today) / 86400000);
-    const text = left > 0
-      ? `Напоминаю: оплата за группу «${m.groups.title}» заканчивается ${m.paid_until}.\n\n` +
-        `Продлить — ${money(m.groups.price_eur)} за следующий месяц.`
-      : `Оплата за группу «${m.groups.title}» закончилась ${m.paid_until}.\n\n` +
-        `Продлить — ${money(m.groups.price_eur)} за месяц.`;
-
-    const kb = new InlineKeyboard().text('Продлить', `grprenew:${m.group_id}`);
-
-    await bot.api.sendMessage(m.users.tg_id, text, { reply_markup: kb })
-      .then(async () => {
-        sent++;
-        await db.supabase
-          .from('group_members')
-          .update({ last_reminded_at: new Date().toISOString() })
-          .eq('id', m.id);
-      })
-      .catch(() => {});
-  }
-
-  return sent;
-}
-
-// ---------------------------------------------------------------------
-// Регистрация обработчиков
-// ---------------------------------------------------------------------
-export function registerGroups(bot) {
-  bot.callbackQuery('menu:lessons', async (ctx) => {
-    await ctx.answerCallbackQuery();
-    await showGroupList(ctx);
-  });
-
-  bot.callbackQuery('noop', (ctx) => ctx.answerCallbackQuery());
-
-  // Набор закрыт: все старые кнопки записи ведут на экран «набор закрыт»
-  bot.callbackQuery(
-    /^(?:(?:grp|grpwant|grplink|wl):.+|club:(?:show|wl|buy:.+))$/,
-    async (ctx) => {
-      await ctx.answerCallbackQuery();
-      await showGroupList(ctx);
-    },
-  );
-
-  // Бесплатный мини-урок: отправляем файл, id хранится в settings (free_file_id)
-  bot.callbackQuery('free:first', async (ctx) => {
-    await ctx.answerCallbackQuery();
-    const settings = await db.getSettings(true);
-    if (!settings.free_file_id) return;
-    await ctx.replyWithDocument(settings.free_file_id, {
-      caption: 'Держи бесплатный мини-урок «Первые шаги» 🎁\n\nЧитай вслух и делай упражнения с ручкой в руках.',
-    });
-  });
-
-  bot.callbackQuery(/^grp:(.+)$/, async (ctx) => {
-    await ctx.answerCallbackQuery();
-    const group = await getGroup(ctx.match[1]);
-    if (!group) return;
-    await showGroupCard(ctx, group);
-  });
-
-  // --- Шаг 1: «Хочу заниматься» — подтверждаем намерение ---------------
-  bot.callbackQuery(/^grpwant:(.+)$/, async (ctx) => {
-    await ctx.answerCallbackQuery();
-    const group = await getGroup(ctx.match[1]);
-    if (!group) return;
-
-    const kb = new InlineKeyboard();
-    kb.text('Да, дайте ссылку', `grplink:${group.id}`).row();
-    kb.text('Пока просто смотрю', `grp:${group.id}`).row();
-
-    await ctx.reply(
-      `Занятия в группе <b>${escapeHtml(group.title)}</b>.\n\n` +
-      `Стоимость: <b>${money(group.price_eur)}</b> в месяц` +
-      (group.drop_in_eur ? ` · разовое ${money(group.drop_in_eur)}` : '') + `.\n` +
-      'Оплату и удобное время обсудим прямо в группе.\n\n' +
-      'Если планируешь заниматься — дам ссылку, переходи и присоединяйся 👇',
-      { parse_mode: 'HTML', reply_markup: kb },
-    );
-  });
-
-  // --- Шаг 2: подтвердил — отправляем ссылку на живую группу -----------
-  bot.callbackQuery(/^grplink:(.+)$/, async (ctx) => {
-    await ctx.answerCallbackQuery();
-    const group = await getGroup(ctx.match[1]);
-    if (!group) return;
-
-    const link = GROUP_LINKS[group.level];
-    if (!link) {
-      return ctx.reply('Ссылка пока готовится, напиши мне — добавлю вручную 🙌',
-        { reply_markup: kbBackMain() });
-    }
-
-    const kb = new InlineKeyboard();
-    kb.url('Перейти в группу', link).row();
-    kb.text('☰ Главное меню', 'menu:main');
-
-    await ctx.reply(
-      `Вот ссылка на группу <b>${escapeHtml(group.title)}</b> 🎉\n\n` +
-      'Переходи, знакомься — я там на связи. До встречи!',
-      { parse_mode: 'HTML', reply_markup: kb },
-    );
-  });
-
-  // --- Разговорный клуб -----------------------------------------------
-  bot.callbackQuery('club:show', async (ctx) => {
-    await ctx.answerCallbackQuery();
-    const { data: club } = await db.supabase
-      .from('club').select('*').eq('is_active', true).maybeSingle();
-    if (!club) return ctx.reply('Клуб пока недоступен.', { reply_markup: kbBackMain() });
-
-    const user = await db.ensureUser(ctx.from);
-    const kb = new InlineKeyboard();
-
-    if (club.is_open) {
-      kb.text(`Месяц · ${money(club.price_month)}`, 'club:buy:month').row();
-      kb.text(`Разовое участие · ${money(club.price_dropin)}`, 'club:buy:dropin').row();
-    } else {
-      kb.text('Сообщить, когда откроется', 'club:wl').row();
-    }
-    kb.text('← Назад', 'menu:lessons');
-
-    await screen(ctx,
-      `💬 <b>${escapeHtml(club.title)}</b>\n\n${club.description ?? ''}` +
-      (club.is_open ? '' : '\n\n📭 Набор пока не открыт.'),
-      kb);
-  });
-
-  bot.callbackQuery(/^club:buy:(month|dropin)$/, async (ctx) => {
-    await ctx.answerCallbackQuery();
-    const kind = ctx.match[1];
-    const { data: club } = await db.supabase.from('club').select('*').maybeSingle();
-    const user = await db.ensureUser(ctx.from);
-    if (!club) return;
-
-    const price = kind === 'month' ? club.price_month : club.price_dropin;
-    const title = kind === 'month' ? 'Разговорный клуб — месяц' : 'Разговорный клуб — разовое участие';
-
-    const order = await db.createOrder(user, {
-      type: kind === 'month' ? 'subscription' : 'digital',
-      id: club.id, title, price_eur: price,
-    });
-    await ctx.reply(
-      `<b>${title}</b>\nК оплате: <b>${money(price)}</b>\n\nВыбери способ оплаты:`,
-      { parse_mode: 'HTML', reply_markup: kbPayMethods(order.id) },
-    );
-  });
-
-  bot.callbackQuery('club:wl', async (ctx) => {
-    await ctx.answerCallbackQuery();
-    const user = await db.ensureUser(ctx.from);
-    await db.supabase.from('waitlist')
-      .upsert({ user_id: user.id, level: 'CLUB' }, { onConflict: 'user_id,level' });
-    await ctx.reply('Записала — напишу, как только откроем клуб 💬',
-      { reply_markup: kbBackMain() });
-    await ctx.api.sendMessage(ENV.ADMIN_CHAT_ID,
-      `💬 Лист ожидания КЛУБ: ${escapeHtml(user.first_name ?? '')} ` +
-      `${user.username ? '@' + user.username : ''}`).catch(() => {});
-  });
-
-  // --- Продление ------------------------------------------------------
-  bot.callbackQuery(/^grprenew:(.+)$/, async (ctx) => {
-    await ctx.answerCallbackQuery();
-    const group = await getGroup(ctx.match[1]);
-    const user  = await db.ensureUser(ctx.from);
-    if (!group) return;
-    await sendInvoice(bot, group, null, user);
-  });
-
-  // --- Лист ожидания --------------------------------------------------
-  bot.callbackQuery(/^wl:(.+)$/, async (ctx) => {
-    await ctx.answerCallbackQuery();
-    const level = ctx.match[1];
-    const user  = await db.ensureUser(ctx.from);
-
-    await db.supabase
-      .from('waitlist')
-      .upsert({ user_id: user.id, level }, { onConflict: 'user_id,level' });
-
-    const { count } = await db.supabase
-      .from('waitlist')
-      .select('id', { count: 'exact', head: true })
-      .eq('level', level);
-
-    await ctx.reply(
-      `Записала тебя в лист ожидания на <b>${escapeHtml(level)}</b> ✍️\n\n` +
-      `Сейчас в списке ${count ?? 1} чел. Как только наберётся группа — ` +
-      `напишу сюда первой(-ым), до всякой рекламы.`,
-      { parse_mode: 'HTML', reply_markup: kbBackMain() },
-    );
-
-    await ctx.api.sendMessage(
-      ENV.ADMIN_CHAT_ID,
-      `📝 Лист ожидания ${level}: ${escapeHtml(user.first_name ?? '')} ` +
-      `${user.username ? '@' + user.username : ''} · всего ${count ?? 1}`,
-      { parse_mode: 'HTML' },
-    ).catch(() => {});
-  });
-
-  // -------------------------------------------------------------------
-  // АДМИНКА: /groups — список, участники, выставить счёт
-  // -------------------------------------------------------------------
-  bot.command('groups', async (ctx) => {
-    if (!isOwner(ctx)) return;
-    const groups = await listGroups();
-    if (!groups.length) return ctx.reply('Групп пока нет.');
-
-    const kb = new InlineKeyboard();
-    for (const g of groups) {
-      kb.text(`${g.level} · ${g.seats_taken}/${g.capacity}`, `agrp:${g.id}`).row();
-    }
-    await ctx.reply('Твои группы:', { reply_markup: kb });
-  });
-
-  bot.callbackQuery(/^agrp:(.+)$/, async (ctx) => {
-    if (!isOwner(ctx)) return ctx.answerCallbackQuery();
-    await ctx.answerCallbackQuery();
-    const group = await getGroup(ctx.match[1]);
-
-    const { data: members } = await db.supabase
-      .from('group_members')
-      .select('*, users(tg_id, first_name, username)')
-      .eq('group_id', group.id)
-      .neq('status', 'left');
-
-    const lines = (members ?? []).map((m) => {
-      const mark = m.status === 'active' ? '✅' : '⏳';
-      const paid = m.paid_until ? ` · до ${m.paid_until}` : '';
-      const who  = m.users.username ? '@' + m.users.username : (m.users.first_name ?? '—');
-      return `${mark} ${who} · ${m.preferred_time ?? '—'}${paid}`;
-    });
-
-    const kb = new InlineKeyboard()
-      .text('💸 Выставить счёт всем неоплатившим', `ainv:${group.id}`);
-
-    await ctx.reply(
-      `<b>${escapeHtml(group.title)}</b>\n` +
-      `Расписание: ${escapeHtml(group.schedule_text || 'не задано')}\n` +
-      `Занято: ${group.seats_taken} из ${group.capacity}\n\n` +
-      (lines.length ? lines.join('\n') : 'Пока никого'),
-      { parse_mode: 'HTML', reply_markup: kb },
-    );
-  });
-
-  bot.callbackQuery(/^ainv:(.+)$/, async (ctx) => {
-    if (!isOwner(ctx)) return ctx.answerCallbackQuery();
-    await ctx.answerCallbackQuery({ text: 'Отправляю счета…' });
-
-    const group = await getGroup(ctx.match[1]);
-    const { data: members } = await db.supabase
-      .from('group_members')
-      .select('*, users(*)')
-      .eq('group_id', group.id)
-      .eq('status', 'reserved');
-
-    let sent = 0;
-    for (const m of members ?? []) {
-      await sendInvoice(bot, group, m, m.users).then(() => sent++).catch(() => {});
-    }
-
-    await ctx.reply(`Счета отправлены: ${sent}`);
-  });
-}
-
 function isOwner(ctx) {
-  return !ENV.OWNER_TG_ID || String(ctx.from?.id) === String(ENV.OWNER_TG_ID);
+  return String(ctx.from?.id) === String(ENV.OWNER_TG_ID);
+}
+
+const STATUS = {
+  planned:   '🕓 запланирован',
+  done:      '✅ проведён',
+  cancelled: '❌ отменён',
+  noshow:    '🚫 не пришёл',
+};
+
+// ---------------------------------------------------------------------
+// Данные
+// ---------------------------------------------------------------------
+async function students() {
+  const { data } = await db.supabase
+    .from('tc_students').select('*').eq('is_active', true).order('name');
+  return data ?? [];
+}
+
+async function ensureStudent(name) {
+  const { data: ex } = await db.supabase
+    .from('tc_students').select('*').ilike('name', name).maybeSingle();
+  if (ex) return ex;
+  const { data } = await db.supabase
+    .from('tc_students').insert({ name }).select().single();
+  return data;
+}
+
+// ---------------------------------------------------------------------
+// Главный экран кабинета
+// ---------------------------------------------------------------------
+async function showCabinet(ctx) {
+  const kb = new InlineKeyboard()
+    .text('➕ Записать урок', 'tc:new').row()
+    .text('📅 Сегодня', 'tc:today').text('📖 Уроки', 'tc:lessons').row()
+    .text('💰 Записать оплату', 'tc:pay').row()
+    .text('📊 За месяц', 'tc:month').text('📈 За неделю', 'tc:week').row()
+    .text('💵 Оплаты', 'tc:payments').text('👤 Ученики', 'tc:students');
+  await ctx.reply(
+    '📚 <b>Кабинет учителя</b>\n\nВыбери, что сделать:',
+    { parse_mode: 'HTML', reply_markup: kb },
+  ).catch(() => {});
+}
+
+// ---------------------------------------------------------------------
+export function registerTeacher(bot) {
+  // Кнопки кабинета (tc:...) меняют то же сообщение, а не присылают новое.
+  // Команды (/cab) и ответы на текст по-прежнему идут новым сообщением.
+  bot.use(async (ctx, next) => {
+    const data = ctx.callbackQuery?.data;
+    if (data?.startsWith('tc:') && ctx.callbackQuery.message) {
+      const sendNew = ctx.reply.bind(ctx);
+      ctx.reply = async (text, other = {}) => {
+        try {
+          return await ctx.editMessageText(text, other);
+        } catch (e) {
+          // Тот же текст и те же кнопки — Telegram не даёт «изменить» на такое же
+          const msg = String(e?.description || e?.message || '');
+          if (msg.includes('message is not modified')) return;
+          return sendNew(text, other);
+        }
+      };
+    }
+    await next();
+  });
+
+  // Открыть кабинет — команда и кнопка
+  bot.command('cab', (ctx) => { if (isOwner(ctx)) return showCabinet(ctx); });
+  bot.command('kabinet', (ctx) => { if (isOwner(ctx)) return showCabinet(ctx); });
+  bot.callbackQuery('tc:home', async (ctx) => {
+    if (!isOwner(ctx)) return ctx.answerCallbackQuery();
+    await ctx.answerCallbackQuery(); await showCabinet(ctx);
+  });
+
+  // ---------- ЗАПИСАТЬ УРОК: выбор ученика ----------
+  bot.callbackQuery('tc:new', async (ctx) => {
+    if (!isOwner(ctx)) return ctx.answerCallbackQuery();
+    await ctx.answerCallbackQuery();
+    const list = await students();
+    if (!list.length) {
+      const u = await db.ensureUser(ctx.from);
+      await db.setState(u.id, 'tc_new_student_then_lesson', {});
+      return ctx.reply('С кем урок? Напиши имя ученика — я его сразу добавлю.');
+    }
+    const kb = new InlineKeyboard();
+    for (const s of list) kb.text(s.name, `tc:nl:${s.id}`).row();
+    kb.text('➕ Новый ученик', 'tc:newstud').row();
+    kb.text('← Назад', 'tc:home');
+    await ctx.reply('С кем урок? Выбери или добавь нового.', { reply_markup: kb });
+  });
+
+  // Новый ученик — просим имя
+  bot.callbackQuery('tc:newstud', async (ctx) => {
+    if (!isOwner(ctx)) return ctx.answerCallbackQuery();
+    await ctx.answerCallbackQuery();
+    const u = await db.ensureUser(ctx.from);
+    await db.setState(u.id, 'tc_newstud', {});
+    await ctx.reply('Как зовут ученика? Напиши имя одним сообщением.');
+  });
+
+  // Выбрали ученика → спрашиваем время
+  bot.callbackQuery(/^tc:nl:(.+)$/, async (ctx) => {
+    if (!isOwner(ctx)) return ctx.answerCallbackQuery();
+    await ctx.answerCallbackQuery();
+    const u = await db.ensureUser(ctx.from);
+    await db.setState(u.id, 'tc_time', { student_id: ctx.match[1] });
+    await ctx.reply('Во сколько урок? Напиши, например 16:00\n(или «-», если без времени)');
+  });
+
+  // ---------- ЗАПИСАТЬ ОПЛАТУ: выбор ученика ----------
+  bot.callbackQuery('tc:pay', async (ctx) => {
+    if (!isOwner(ctx)) return ctx.answerCallbackQuery();
+    await ctx.answerCallbackQuery();
+    const list = await students();
+    if (!list.length) {
+      const u = await db.ensureUser(ctx.from);
+      await db.setState(u.id, 'tc_new_student_then_pay', {});
+      return ctx.reply('От кого оплата? Напиши имя ученика — я его сразу добавлю.');
+    }
+    const kb = new InlineKeyboard();
+    for (const s of list) kb.text(s.name, `tc:pl:${s.id}`).row();
+    kb.text('➕ Новый ученик', 'tc:pnew').row();
+    kb.text('← Назад', 'tc:home');
+    await ctx.reply('От кого оплата? Выбери или добавь нового.', { reply_markup: kb });
+  });
+
+  // Новый ученик со стороны оплаты
+  bot.callbackQuery('tc:pnew', async (ctx) => {
+    if (!isOwner(ctx)) return ctx.answerCallbackQuery();
+    await ctx.answerCallbackQuery();
+    const u = await db.ensureUser(ctx.from);
+    await db.setState(u.id, 'tc_new_student_then_pay', {});
+    await ctx.reply('Напиши имя ученика — я его добавлю.');
+  });
+
+  bot.callbackQuery(/^tc:pl:(.+)$/, async (ctx) => {
+    if (!isOwner(ctx)) return ctx.answerCallbackQuery();
+    await ctx.answerCallbackQuery();
+    const u = await db.ensureUser(ctx.from);
+    await db.setState(u.id, 'tc_payamount', { student_id: ctx.match[1] });
+    await ctx.reply('Сколько заплатили? Напиши сумму в гривнах, например 700');
+  });
+
+  // ---------- СЕГОДНЯ ----------
+  bot.callbackQuery('tc:today', async (ctx) => {
+    if (!isOwner(ctx)) return ctx.answerCallbackQuery();
+    await ctx.answerCallbackQuery();
+    await sendToday(ctx);
+  });
+  bot.command('today', (ctx) => { if (isOwner(ctx)) return sendToday(ctx); });
+
+  async function sendToday(ctx) {
+    const d = today();
+    const { data: lessons } = await db.supabase
+      .from('tc_lessons').select('*').eq('lesson_date', d)
+      .order('lesson_time', { ascending: true });
+    if (!lessons?.length) {
+      return ctx.reply('На сегодня уроков нет.', {
+        reply_markup: new InlineKeyboard().text('← В кабинет', 'tc:home'),
+      });
+    }
+    const kb = new InlineKeyboard();
+    let txt = `📅 <b>Сегодня, ${fmtDate(d)}</b>\n\n`;
+    for (const l of lessons) {
+      txt += `${l.lesson_time || '—'} · ${l.student_name} · ${uah(l.price_uah)} · ${STATUS[l.status]}\n`;
+      if (l.status === 'planned') {
+        kb.text(`✅ ${l.student_name}`, `tc:done:${l.id}`)
+          .text(`❌`, `tc:cancel:${l.id}`)
+          .text(`🚫`, `tc:noshow:${l.id}`).row();
+      }
+    }
+    kb.text('← В кабинет', 'tc:home');
+    await ctx.reply(txt, { parse_mode: 'HTML', reply_markup: kb });
+  }
+
+  // Отметки статуса
+  for (const [act, st] of [['done','done'],['cancel','cancelled'],['noshow','noshow']]) {
+    bot.callbackQuery(new RegExp(`^tc:${act}:(.+)$`), async (ctx) => {
+      if (!isOwner(ctx)) return ctx.answerCallbackQuery();
+      // берём урок ДО обновления, чтобы не списать дважды
+      const { data: les } = await db.supabase
+        .from('tc_lessons').select('*').eq('id', ctx.match[1]).maybeSingle();
+      await db.supabase.from('tc_lessons').update({ status: st }).eq('id', ctx.match[1]);
+      // Списываем из абонемента только при переходе в «проведён»
+      let extra = '';
+      if (st === 'done' && les && les.status !== 'done' && les.student_id) {
+        const { data: stud } = await db.supabase
+          .from('tc_students').select('name, package_left').eq('id', les.student_id).single();
+        if (stud && stud.package_left > 0) {
+          const left = stud.package_left - 1;
+          await db.supabase.from('tc_students')
+            .update({ package_left: left }).eq('id', les.student_id);
+          extra = left > 0
+            ? ` · абонемент: осталось ${left}`
+            : ` · абонемент закончился ⚠️`;
+        }
+      }
+      await ctx.answerCallbackQuery({ text: STATUS[st] + extra });
+      await sendToday(ctx);
+    });
+  }
+
+  // ---------- ВСЕ УРОКИ (последние) ----------
+  bot.callbackQuery('tc:lessons', async (ctx) => {
+    if (!isOwner(ctx)) return ctx.answerCallbackQuery();
+    await ctx.answerCallbackQuery();
+    const { data } = await db.supabase
+      .from('tc_lessons').select('*')
+      .order('lesson_date', { ascending: false }).limit(15);
+    if (!data?.length) {
+      return ctx.reply('Пока пусто', {
+        reply_markup: new InlineKeyboard().text('← В кабинет', 'tc:home') });
+    }
+    let txt = '📖 <b>Последние уроки</b>\n\nНажми 🗑, чтобы удалить запись.\n\n';
+    const kb = new InlineKeyboard();
+    for (const l of data) {
+      txt += `${fmtDate(l.lesson_date)} ${l.lesson_time || ''} · ${l.student_name} · ${uah(l.price_uah)} · ${STATUS[l.status]}\n`;
+      kb.text(`🗑 ${l.student_name} ${fmtDate(l.lesson_date)}`, `tc:dellesson:${l.id}`).row();
+    }
+    kb.text('← В кабинет', 'tc:home');
+    await ctx.reply(txt, { parse_mode: 'HTML', reply_markup: kb });
+  });
+
+  // Удаление урока — с подтверждением
+  bot.callbackQuery(/^tc:dellesson:(.+)$/, async (ctx) => {
+    if (!isOwner(ctx)) return ctx.answerCallbackQuery();
+    await ctx.answerCallbackQuery();
+    const { data: l } = await db.supabase
+      .from('tc_lessons').select('*').eq('id', ctx.match[1]).maybeSingle();
+    if (!l) return ctx.reply('Запись уже удалена.');
+    const kb = new InlineKeyboard()
+      .text('🗑 Да, удалить', `tc:dellesson2:${l.id}`)
+      .text('Отмена', 'tc:lessons');
+    await ctx.reply(
+      `Удалить урок?\n${l.student_name} · ${fmtDate(l.lesson_date)} ${l.lesson_time || ''} · ${uah(l.price_uah)}`,
+      { reply_markup: kb });
+  });
+  bot.callbackQuery(/^tc:dellesson2:(.+)$/, async (ctx) => {
+    if (!isOwner(ctx)) return ctx.answerCallbackQuery();
+    await db.supabase.from('tc_lessons').delete().eq('id', ctx.match[1]);
+    await ctx.answerCallbackQuery({ text: 'Удалено' });
+    await ctx.reply('Урок удалён 🗑', {
+      reply_markup: new InlineKeyboard().text('← В кабинет', 'tc:home') });
+  });
+
+  // ---------- ОПЛАТЫ (список + удаление) ----------
+  bot.callbackQuery('tc:payments', async (ctx) => {
+    if (!isOwner(ctx)) return ctx.answerCallbackQuery();
+    await ctx.answerCallbackQuery();
+    const { data } = await db.supabase
+      .from('tc_payments').select('*')
+      .order('pay_date', { ascending: false }).limit(15);
+    if (!data?.length) {
+      return ctx.reply('Оплат пока нет', {
+        reply_markup: new InlineKeyboard().text('← В кабинет', 'tc:home') });
+    }
+    const KIND = { single: 'разовая', package: 'абонемент', other: 'другое' };
+    let txt = '💰 <b>Последние оплаты</b>\n\nНажми 🗑, чтобы удалить.\n\n';
+    const kb = new InlineKeyboard();
+    for (const p of data) {
+      txt += `${fmtDate(p.pay_date)} · ${p.student_name} · ${uah(p.amount_uah)} · ${KIND[p.kind]}\n`;
+      kb.text(`🗑 ${p.student_name} ${uah(p.amount_uah)}`, `tc:delpay:${p.id}`).row();
+    }
+    kb.text('← В кабинет', 'tc:home');
+    await ctx.reply(txt, { parse_mode: 'HTML', reply_markup: kb });
+  });
+  bot.callbackQuery(/^tc:delpay:(.+)$/, async (ctx) => {
+    if (!isOwner(ctx)) return ctx.answerCallbackQuery();
+    await ctx.answerCallbackQuery();
+    const { data: p } = await db.supabase
+      .from('tc_payments').select('*').eq('id', ctx.match[1]).maybeSingle();
+    if (!p) return ctx.reply('Запись уже удалена.');
+    const kb = new InlineKeyboard()
+      .text('🗑 Да, удалить', `tc:delpay2:${p.id}`)
+      .text('Отмена', 'tc:payments');
+    await ctx.reply(
+      `Удалить оплату?\n${p.student_name} · ${uah(p.amount_uah)} · ${fmtDate(p.pay_date)}`,
+      { reply_markup: kb });
+  });
+  bot.callbackQuery(/^tc:delpay2:(.+)$/, async (ctx) => {
+    if (!isOwner(ctx)) return ctx.answerCallbackQuery();
+    await db.supabase.from('tc_payments').delete().eq('id', ctx.match[1]);
+    await ctx.answerCallbackQuery({ text: 'Удалено' });
+    await ctx.reply('Оплата удалена 🗑', {
+      reply_markup: new InlineKeyboard().text('← В кабинет', 'tc:home') });
+  });
+
+  // ---------- ОТЧЁТЫ ----------
+  bot.callbackQuery('tc:month', async (ctx) => {
+    if (!isOwner(ctx)) return ctx.answerCallbackQuery();
+    await ctx.answerCallbackQuery();
+    await report(ctx, monthStart(), today(), 'за месяц');
+  });
+  bot.command('month', (ctx) => { if (isOwner(ctx)) return report(ctx, monthStart(), today(), 'за месяц'); });
+  bot.callbackQuery('tc:week', async (ctx) => {
+    if (!isOwner(ctx)) return ctx.answerCallbackQuery();
+    await ctx.answerCallbackQuery();
+    const w = new Date(); w.setDate(w.getDate() - 6);
+    await report(ctx, w.toISOString().slice(0, 10), today(), 'за неделю');
+  });
+
+  async function report(ctx, from, to, label) {
+    const { data: lessons } = await db.supabase
+      .from('tc_lessons').select('*')
+      .gte('lesson_date', from).lte('lesson_date', to);
+    const { data: pays } = await db.supabase
+      .from('tc_payments').select('*')
+      .gte('pay_date', from).lte('pay_date', to);
+    const done = (lessons ?? []).filter((l) => l.status === 'done');
+    const cancelled = (lessons ?? []).filter((l) => l.status === 'cancelled' || l.status === 'noshow');
+    const earned = (pays ?? []).reduce((a, p) => a + Number(p.amount_uah), 0);
+    const lessonSum = done.reduce((a, l) => a + Number(l.price_uah), 0);
+    // по ученикам
+    const byStud = {};
+    for (const l of done) byStud[l.student_name] = (byStud[l.student_name] || 0) + 1;
+    const studLines = Object.entries(byStud)
+      .sort((a, b) => b[1] - a[1])
+      .map(([n, c]) => `  ${n} — ${c}`).join('\n');
+    await ctx.reply(
+      `📊 <b>Отчёт ${label}</b>\n` +
+      `${fmtDate(from)} — ${fmtDate(to)}\n\n` +
+      `Проведено уроков: <b>${done.length}</b>\n` +
+      `Отменено/не пришли: ${cancelled.length}\n` +
+      `Сумма проведённых уроков: ${uah(lessonSum)}\n\n` +
+      `💰 Получено оплат: <b>${uah(earned)}</b>\n\n` +
+      (studLines ? `<b>По ученикам:</b>\n${studLines}` : ''),
+      { parse_mode: 'HTML',
+        reply_markup: new InlineKeyboard().text('← В кабинет', 'tc:home') },
+    );
+  }
+
+  // ---------- УЧЕНИКИ ----------
+  bot.callbackQuery('tc:students', async (ctx) => {
+    if (!isOwner(ctx)) return ctx.answerCallbackQuery();
+    await ctx.answerCallbackQuery();
+    const list = await students();
+    let txt = '👤 <b>Ученики</b>\n\n';
+    const kb = new InlineKeyboard();
+    for (const s of list) {
+      const { count } = await db.supabase.from('tc_lessons')
+        .select('id', { count: 'exact', head: true })
+        .eq('student_id', s.id).eq('status', 'done');
+      const price = s.default_price_uah ? `${Number(s.default_price_uah).toFixed(0)} грн` : 'цена не задана';
+      const pack = s.package_left > 0 ? ` · 🎟 абонемент: ${s.package_left}` : '';
+      txt += `${s.name} — ${count ?? 0} уроков · ${price}${pack}\n`;
+      kb.text(`💵 ${s.name}`, `tc:setprice:${s.id}`).row();
+    }
+    kb.text('➕ Новый ученик', 'tc:newstud').row();
+    kb.text('← В кабинет', 'tc:home');
+    await ctx.reply(txt || 'Пока никого', { parse_mode: 'HTML', reply_markup: kb });
+  });
+
+  // Изменить привычную цену ученика
+  bot.callbackQuery(/^tc:setprice:(.+)$/, async (ctx) => {
+    if (!isOwner(ctx)) return ctx.answerCallbackQuery();
+    await ctx.answerCallbackQuery();
+    const u = await db.ensureUser(ctx.from);
+    const { data: stud } = await db.supabase
+      .from('tc_students').select('name').eq('id', ctx.match[1]).single();
+    await db.setState(u.id, 'tc_setprice', { student_id: ctx.match[1] });
+    await ctx.reply(`Новая цена урока для ${stud.name}? Напиши сумму в гривнах.`);
+  });
+
+  // ---------- Приём текстовых ответов (состояния) ----------
+  bot.on('message:text', async (ctx, next) => {
+    if (!isOwner(ctx)) return next();
+    if (ctx.message.text?.startsWith('/')) return next();
+    const u = await db.ensureUser(ctx.from);
+    const st = u.state;
+    if (!st || !st.startsWith('tc_')) return next();
+    const txt = ctx.message.text.trim();
+
+    if (st === 'tc_newstud') {
+      const s = await ensureStudent(txt);
+      await db.clearState(u.id);
+      const kb = new InlineKeyboard()
+        .text('Записать ему урок', `tc:nl:${s.id}`).row()
+        .text('← В кабинет', 'tc:home');
+      return ctx.reply(`Добавила ученика: ${s.name} ✅`, { reply_markup: kb });
+    }
+    // Новый ученик → сразу к записи урока
+    if (st === 'tc_new_student_then_lesson') {
+      const s = await ensureStudent(txt);
+      await db.setState(u.id, 'tc_time', { student_id: s.id });
+      return ctx.reply(
+        `Ученик ${s.name} добавлен ✅\n\nВо сколько урок? Например 16:00 (или «-», если без времени)`,
+      );
+    }
+    // Новый ученик → сразу к записи оплаты
+    if (st === 'tc_new_student_then_pay') {
+      const s = await ensureStudent(txt);
+      await db.setState(u.id, 'tc_payamount', { student_id: s.id });
+      return ctx.reply(
+        `Ученик ${s.name} добавлен ✅\n\nСколько заплатили? Сумма в гривнах, например 700`,
+      );
+    }
+    if (st === 'tc_time') {
+      const sd = { ...u.state_data, time: txt === '-' ? null : txt };
+      await db.setState(u.id, 'tc_price', sd);
+      // есть ли цена по умолчанию у ученика
+      const { data: stud } = await db.supabase
+        .from('tc_students').select('name, default_price_uah').eq('id', sd.student_id).single();
+      if (stud?.default_price_uah > 0) {
+        const kb = new InlineKeyboard()
+          .text(`${Number(stud.default_price_uah).toFixed(0)} грн (как обычно)`, `tc:useprice:${stud.default_price_uah}`).row()
+          .text('Другая сумма', 'tc:otherprice');
+        return ctx.reply(`Цена урока для ${stud.name}?`, { reply_markup: kb });
+      }
+      return ctx.reply('Цена урока в гривнах? Например 700\n(или «0», если бесплатно/абонемент)');
+    }
+    if (st === 'tc_price') {
+      const price = Number(txt.replace(',', '.')) || 0;
+      await saveLesson(ctx, price);
+      return;
+    }
+    if (st === 'tc_setprice') {
+      const price = Number(txt.replace(',', '.'));
+      if (!(price >= 0)) return ctx.reply('Нужна сумма числом, например 700');
+      const { data: stud } = await db.supabase
+        .from('tc_students')
+        .update({ default_price_uah: price })
+        .eq('id', u.state_data.student_id).select('name').single();
+      await db.clearState(u.id);
+      return ctx.reply(`Готово: цена для ${stud.name} теперь ${price} грн ✅`, {
+        reply_markup: new InlineKeyboard().text('← В кабинет', 'tc:home'),
+      });
+    }
+    if (st === 'tc_packcount') {
+      const count = parseInt(txt, 10);
+      if (!(count > 0)) return ctx.reply('Нужно число уроков, например 10');
+      const { student_id, amount } = u.state_data;
+      const { data: stud } = await db.supabase
+        .from('tc_students').select('name, package_left').eq('id', student_id).single();
+      await db.supabase.from('tc_payments').insert({
+        student_id, student_name: stud.name,
+        amount_uah: amount, pay_date: today(), kind: 'package',
+        note: `абонемент ${count} уроков`,
+      });
+      // добавляем уроки к остатку (если старый абонемент не закончился — плюсуем)
+      await db.supabase.from('tc_students').update({
+        package_left: (stud.package_left || 0) + count,
+        package_total: count,
+      }).eq('id', student_id);
+      await db.clearState(u.id);
+      return ctx.reply(
+        `Абонемент записан: ${stud.name} · ${uah(amount)} · ${count} уроков ✅\n` +
+        `Теперь на балансе: ${(stud.package_left || 0) + count} уроков.`,
+        { reply_markup: new InlineKeyboard().text('← В кабинет', 'tc:home') });
+    }
+    if (st === 'tc_payamount') {
+      const amount = Number(txt.replace(',', '.'));
+      if (!(amount > 0)) return ctx.reply('Нужна сумма числом, например 700');
+      await db.setState(u.id, 'tc_paykind', { ...u.state_data, amount });
+      const kb = new InlineKeyboard()
+        .text('Разовая', 'tc:pk:single').text('Абонемент', 'tc:pk:package')
+        .text('Другое', 'tc:pk:other');
+      return ctx.reply('Что за оплата?', { reply_markup: kb });
+    }
+    return next();
+  });
+
+  // Быстрый выбор привычной цены
+  bot.callbackQuery(/^tc:useprice:(\d+(?:\.\d+)?)$/, async (ctx) => {
+    if (!isOwner(ctx)) return ctx.answerCallbackQuery();
+    await ctx.answerCallbackQuery();
+    await saveLesson(ctx, Number(ctx.match[1]));
+  });
+  bot.callbackQuery('tc:otherprice', async (ctx) => {
+    if (!isOwner(ctx)) return ctx.answerCallbackQuery();
+    await ctx.answerCallbackQuery();
+    await ctx.reply('Напиши сумму в гривнах, например 700');
+  });
+
+  // Общая функция сохранения урока
+  async function saveLesson(ctx, price) {
+    const u = await db.ensureUser(ctx.from);
+    const { student_id, time } = u.state_data ?? {};
+    const { data: stud } = await db.supabase
+      .from('tc_students').select('name, default_price_uah').eq('id', student_id).single();
+    await db.supabase.from('tc_lessons').insert({
+      student_id, student_name: stud.name,
+      lesson_date: today(), lesson_time: time, price_uah: price,
+      status: 'planned',
+    });
+    // запоминаем цену как обычную, если её ещё не было
+    if (!stud.default_price_uah && price > 0) {
+      await db.supabase.from('tc_students')
+        .update({ default_price_uah: price }).eq('id', student_id);
+    }
+    await db.clearState(u.id);
+    const kb = new InlineKeyboard()
+      .text('📅 Сегодня', 'tc:today').row()
+      .text('← В кабинет', 'tc:home');
+    await ctx.reply(
+      `Записала урок: ${stud.name}${time ? ' в ' + time : ''} · ${price} грн ✅`,
+      { reply_markup: kb });
+  }
+
+  // Тип оплаты → сохраняем
+  bot.callbackQuery(/^tc:pk:(\w+)$/, async (ctx) => {
+    if (!isOwner(ctx)) return ctx.answerCallbackQuery();
+    const kind = ctx.match[1];
+    const u = await db.ensureUser(ctx.from);
+    const { student_id, amount } = u.state_data ?? {};
+    if (!amount) { await ctx.answerCallbackQuery(); return; }
+    // Абонемент — спрашиваем количество уроков перед сохранением
+    if (kind === 'package') {
+      await db.setState(u.id, 'tc_packcount', { student_id, amount });
+      await ctx.answerCallbackQuery();
+      return ctx.reply('Сколько уроков в абонементе? Напиши число, например 10');
+    }
+    const { data: stud } = await db.supabase
+      .from('tc_students').select('name').eq('id', student_id).single();
+    await db.supabase.from('tc_payments').insert({
+      student_id, student_name: stud.name,
+      amount_uah: amount, pay_date: today(), kind,
+    });
+    await db.clearState(u.id);
+    await ctx.answerCallbackQuery({ text: 'Записано' });
+    await ctx.reply(
+      `Оплата записана: ${stud.name} · ${uah(amount)} ✅`,
+      { reply_markup: new InlineKeyboard().text('← В кабинет', 'tc:home') },
+    );
+  });
+}
+
+// ---------------------------------------------------------------------
+// Вечернее напоминание (вызывается кроном в 21:00 Киев)
+// ---------------------------------------------------------------------
+export async function sendEveningReminder(bot) {
+  if (!ENV.OWNER_TG_ID) return;
+  const d = today();
+  const { data: lessons } = await db.supabase
+    .from('tc_lessons').select('*').eq('lesson_date', d);
+
+  const planned = (lessons ?? []).filter((l) => l.status === 'planned');
+
+  let txt = planned.length
+    ? `🌙 <b>Вечерний итог</b>\n\nОтметь, как прошли уроки, и не забудь записать завтрашние:\n`
+    : `🌙 <b>Вечерний итог</b>\n\nНе забудь записать уроки за сегодня (кто был, кто нет) и запланировать завтрашние 📝`;
+
+  const kb = new InlineKeyboard();
+  for (const l of planned) {
+    txt += `${l.lesson_time || '—'} · ${l.student_name}\n`;
+    kb.text(`✅ ${l.student_name}`, `tc:done:${l.id}`).row();
+  }
+  kb.text('➕ Записать урок', 'tc:new').row();
+  kb.text('📅 Сегодня', 'tc:today');
+
+  await bot.api.sendMessage(ENV.OWNER_TG_ID, txt, {
+    parse_mode: 'HTML',
+    reply_markup: kb,
+  }).catch(() => {});
 }
