@@ -80,14 +80,20 @@ function groupLine(g) {
 }
 
 export async function showGroupList(ctx) {
-  const kb = new InlineKeyboard()
-    .text('📖 Мини-бук', 'menu:materials').row()
-    .text('← В главное меню', 'menu:main');
+  const settings = await db.getSettings(true);
+
+  const kb = new InlineKeyboard();
+  // Кнопка бесплатного файла появляется сама, когда в settings есть free_file_id
+  if (settings.free_file_id) {
+    kb.text('🎁 Бесплатный мини-урок: первые шаги', 'free:first').row();
+  }
+  kb.text('📘 Книги и материалы', 'menu:materials').row();
+  kb.text('← В главное меню', 'menu:main');
 
   const text =
     '📚 <b>Занятия с преподавателем</b>\n\n' +
     'Набор на занятия сейчас закрыт.\n\n' +
-    'Пока можно заниматься самостоятельно — загляни в материалы 👇';
+    'Пока можно заниматься самостоятельно — выбирай 👇';
 
   await screen(ctx, text, kb);
 }
@@ -287,6 +293,16 @@ export function registerGroups(bot) {
       await showGroupList(ctx);
     },
   );
+
+  // Бесплатный мини-урок: отправляем файл, id хранится в settings (free_file_id)
+  bot.callbackQuery('free:first', async (ctx) => {
+    await ctx.answerCallbackQuery();
+    const settings = await db.getSettings(true);
+    if (!settings.free_file_id) return;
+    await ctx.replyWithDocument(settings.free_file_id, {
+      caption: 'Держи бесплатный мини-урок «Первые шаги» 🎁\n\nЧитай вслух и делай упражнения с ручкой в руках.',
+    });
+  });
 
   bot.callbackQuery(/^grp:(.+)$/, async (ctx) => {
     await ctx.answerCallbackQuery();
