@@ -71,37 +71,23 @@ export async function memberships(userId) {
 function groupLine(g) {
   // Интенсив по грамматике — своя подпись
   if (g.level === 'A1-B1') {
-    return `🎯 Интенсив по грамматике А1–Б1 · набор открыт`;
+    return `🎯 Интенсив по грамматике А1–Б1`;
   }
 
-  // Обычная группа: единообразно «набор открыт» (не тянем дату из базы)
-  return `👥 Группа ${g.level} · набор открыт`;
+  // Обычная группа: уровень + расписание (без счётчика мест)
+  const when = g.schedule_text || g.start_note || '';
+  return `👥 Группа ${g.level}${when ? ' · ' + when : ''}`;
 }
 
 export async function showGroupList(ctx) {
-  const groups = await listGroups();
-  const settings = await db.getSettings();
-  const waitLevels = (settings.waitlist_levels || '')
-    .split(',').map((s) => s.trim()).filter(Boolean);
-
-  const openLevels = new Set(groups.map((g) => g.level));
-
-  const kb = new InlineKeyboard();
-  for (const g of groups) {
-    kb.text(groupLine(g), `grp:${g.id}`).row();
-  }
-  for (const lvl of waitLevels) {
-    if (openLevels.has(lvl)) continue;
-    kb.text(`⚪️ ${lvl} группа — лист ожидания`, `wl:${lvl}`).row();
-  }
-  kb.text('🎓 Индивидуальные уроки', 'slots:days').row();
-  kb.text('💬 Разговорный клуб · набор открыт', 'club:show').row();
-  kb.text('✍️ Связаться со мной', 'menu:contact').row();
-  kb.text('← В главное меню', 'menu:main');
+  const kb = new InlineKeyboard()
+    .text('📖 Мини-бук', 'menu:materials').row()
+    .text('← В главное меню', 'menu:main');
 
   const text =
     '📚 <b>Занятия с преподавателем</b>\n\n' +
-    'Выбирай уровень — расскажу подробнее.';
+    'Набор на занятия сейчас закрыт.\n\n' +
+    'Пока можно заниматься самостоятельно — загляни в материалы 👇';
 
   await screen(ctx, text, kb);
 }
@@ -292,6 +278,15 @@ export function registerGroups(bot) {
   });
 
   bot.callbackQuery('noop', (ctx) => ctx.answerCallbackQuery());
+
+  // Набор закрыт: все старые кнопки записи ведут на экран «набор закрыт»
+  bot.callbackQuery(
+    /^(?:(?:grp|grpwant|grplink|wl):.+|club:(?:show|wl|buy:.+))$/,
+    async (ctx) => {
+      await ctx.answerCallbackQuery();
+      await showGroupList(ctx);
+    },
+  );
 
   bot.callbackQuery(/^grp:(.+)$/, async (ctx) => {
     await ctx.answerCallbackQuery();
