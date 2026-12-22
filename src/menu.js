@@ -50,13 +50,17 @@ export async function showSection(ctx, section, prefix = '') {
 
   const { InlineKeyboard } = await import('grammy');
   const kb = new InlineKeyboard();
-  if (hasFree) kb.text('🎁 Бесплатно: первые шаги', 'free:first').row();
+  if (hasFree) kb.text('🎁 Пробная часть книги — бесплатно', 'free:first').row();
   for (const p of products) {
     kb.text(`${p.title} · ${money(p.price_eur)}`, `card:${p.id}`).row();
   }
   kb.text('← В главное меню', 'menu:main');
 
-  const text = `${prefix}${prefix ? '\n\n' : ''}${SECTION_TITLES[section]}`;
+  const intro = hasFree
+    ? '\n\nНачни с бесплатной пробной части — это первые шаги из книги «Азы немецкого A0–A1». ' +
+      'Понравится — полная книга ниже 👇'
+    : '';
+  const text = `${prefix}${prefix ? '\n\n' : ''}${SECTION_TITLES[section]}${intro}`;
   await screen(ctx, text, kb);
 }
 
