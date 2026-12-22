@@ -206,11 +206,57 @@ export function registerTeacher(bot) {
     const base = studentId
       ? { student_id: studentId }
       : (u.state_data ?? {});
+    // Быстрый путь: если знаем обычную цену и обычное время ученика — одна кнопка
+    if (base.student_id) {
+      const { data: stud } = await db.supabase
+        .from('tc_students').select('name, default_price_uah, currency')
+        .eq('id', base.student_id).maybeSingle();
+      const { data: last } = await db.supabase
+        .from('tc_lessons').select('lesson_time')
+        .eq('student_id', base.student_id).not('lesson_time', 'is', null)
+        .order('lesson_date', { ascending: false }).limit(1);
+      const usualTime = last?.[0]?.lesson_time;
+      if (stud && stud.default_price_uah > 0 && usualTime) {
+        const price = Number(stud.default_price_uah);
+        await db.setState(u.id, 'tc_quick', { ...base, date, time: usualTime, price });
+        const kb = new InlineKeyboard()
+          .text('✅ Записать', 'tc:quick:ok').row()
+          .text('🕐 Другое время', 'tc:quick:time').text('💵 Другая цена', 'tc:quick:price');
+        return ctx.reply(
+          `${stud.name} · ${fmtDate(date)} · ${usualTime} · ${money(price, stud.currency)}\n\nЗаписать как обычно?`,
+          { reply_markup: kb },
+        );
+      }
+    }
     await db.setState(u.id, 'tc_time', { ...base, date });
     await ctx.reply(
       `Дата: ${fmtDate(date)}.\nВо сколько урок? Напиши, например 16:00\n(или «-», если без времени)`,
     );
   }
+
+  // Быстрая запись «как обычно»
+  bot.callbackQuery('tc:quick:ok', async (ctx) => {
+    if (!isOwner(ctx)) return ctx.answerCallbackQuery();
+    await ctx.answerCallbackQuery();
+    const u = await db.ensureUser(ctx.from);
+    if (u.state !== 'tc_quick') return;
+    await saveLesson(ctx, Number(u.state_data?.price) || 0, false);
+  });
+  bot.callbackQuery('tc:quick:time', async (ctx) => {
+    if (!isOwner(ctx)) return ctx.answerCallbackQuery();
+    await ctx.answerCallbackQuery();
+    const u = await db.ensureUser(ctx.from);
+    const { student_id, date } = u.state_data ?? {};
+    await db.setState(u.id, 'tc_time', { student_id, date });
+    await ctx.reply(`Дата: ${fmtDate(date)}.\nВо сколько урок? Напиши, например 16:00\n(или «-», если без времени)`);
+  });
+  bot.callbackQuery('tc:quick:price', async (ctx) => {
+    if (!isOwner(ctx)) return ctx.answerCallbackQuery();
+    await ctx.answerCallbackQuery();
+    const u = await db.ensureUser(ctx.from);
+    await db.setState(u.id, 'tc_price', u.state_data ?? {});
+    await ctx.reply('Напиши цену урока числом, например 12');
+  });
 
   // ---------- ЗАПИСАТЬ ОПЛАТУ: выбор ученика ----------
   bot.callbackQuery('tc:pay', async (ctx) => {
