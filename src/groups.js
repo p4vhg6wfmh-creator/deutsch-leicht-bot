@@ -85,7 +85,7 @@ export async function showGroupList(ctx) {
   const kb = new InlineKeyboard();
   // Кнопка бесплатного файла появляется сама, когда в settings есть free_file_id
   if (settings.free_file_id) {
-    kb.text('🎁 Бесплатный мини-урок: первые шаги', 'free:first').row();
+    kb.text('🎁 Пробная часть книги — бесплатно', 'free:first').row();
   }
   kb.text('📘 Книги и материалы', 'menu:materials').row();
   kb.text('← В главное меню', 'menu:main');
@@ -300,7 +300,11 @@ export function registerGroups(bot) {
     const settings = await db.getSettings(true);
     if (!settings.free_file_id) return;
     await ctx.replyWithDocument(settings.free_file_id, {
-      caption: 'Держи бесплатный мини-урок «Первые шаги» 🎁\n\nЧитай вслух и делай упражнения с ручкой в руках.',
+      caption:
+        'Держи бесплатную пробную часть книги «Deutsch A0–A1. Азы немецкого» 🎁\n\n' +
+        'Читай вслух и делай упражнения с ручкой в руках. ' +
+        'Понравится — полная книга (281 страница, упражнения, аудио) ждёт тебя в разделе «Книги и материалы».',
+      reply_markup: new InlineKeyboard().text('📘 Полная книга', 'menu:materials'),
     });
   });
 
