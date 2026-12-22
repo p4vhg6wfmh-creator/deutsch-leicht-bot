@@ -8,14 +8,14 @@ import { isSubscribed } from './channel.js';
 
 const SECTION_TITLES = {
   lessons:   '📚 <b>Занятия с преподавателем</b>',
-  materials: '🎧 <b>Материалы и курсы</b>',
+  materials: '📚 <b>Книги и материалы</b>',
   club:      '🔑 <b>Клуб Deutsch bewusst</b>',
 };
 
 // Куда вести человека после ответа на входной вопрос
 const ENTRY_SECTION = {
-  zero:     'lessons',
-  speaking: 'lessons',
+  zero:     'materials',
+  speaking: 'materials',
   self:     'materials',
   browsing: 'main',
 };
@@ -32,21 +32,25 @@ export async function showMain(ctx) {
 
 export async function showSection(ctx, section, prefix = '') {
   const products = await db.listProducts(section);
+  // В «Книгах и материалах» первой строкой — бесплатный мини-урок
+  const settings = await db.getSettings(true);
+  const hasFree = section === 'materials' && !!settings.free_file_id;
 
-  if (!products.length) {
+  if (!products.length && !hasFree) {
     await screen(ctx, T.emptySection, kbBackMain());
     return;
   }
 
   // Один продукт в разделе — показываем карточку сразу,
   // и «назад» ведёт в главное меню, а не обратно в этот же раздел
-  if (products.length === 1) {
+  if (products.length === 1 && !hasFree) {
     await showProduct(ctx, products[0], prefix, 'menu:main');
     return;
   }
 
   const { InlineKeyboard } = await import('grammy');
   const kb = new InlineKeyboard();
+  if (hasFree) kb.text('🎁 Бесплатно: первые шаги', 'free:first').row();
   for (const p of products) {
     kb.text(`${p.title} · ${money(p.price_eur)}`, `card:${p.id}`).row();
   }
